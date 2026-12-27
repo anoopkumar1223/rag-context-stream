@@ -1,0 +1,212 @@
+name: rag-cdc
+
+
+services:
+ # Source database: the documents we capture. wal_level=logical is required by Debezium.
+ source-db:
+   image: postgres:16
+   container_name: source-db
+   command:
+     - postgres
+     - -c
+     - wal_level=logical
+     - -c
+     - max_replication_slots=4
+     - -c
+     - max_wal_senders=4
+   environment:
+     POSTGRES_DB: docs
+     POSTGRES_USER: postgres
+     POSTGRES_PASSWORD: postgres
+   ports:
+     - "5432:5432"
+   volumes:
+     - source-db-data:/var/lib/postgresql/data
+   healthcheck:
+     test: ["CMD-SHELL", "pg_isready -U postgres -d docs"]
+     interval: 5s
+     timeout: 5s
+     retries: 20
+
+
+ # One-shot: applies infra/source-db/migrations (tables, debezium role, publication, seed data).
+ flyway:
+   image: flyway/flyway:11
+   container_name: flyway
+   depends_on:
+     source-db:
+       condition: service_healthy
+   environment:
+     FLYWAY_URL: jdbc:postgresql://source-db:5432/docs
+     FLYWAY_USER: postgres
+     FLYWAY_PASSWORD: postgres
+     FLYWAY_LOCATIONS: filesystem:/flyway/sql
+     FLYWAY_CONNECT_RETRIES: 10
+     FLYWAY_PLACEHOLDERS_DEBEZIUMPASSWORD: debezium
+   volumes:
+     - ./infra/source-db/migrations:/flyway/sql:ro
+   command: migrate
+   restart: "no"
+
+
+ # Vector store: chunks + embeddings written by the Java consumer.
+ vector-db:
+   image: pgvector/pgvector:pg16
+   container_name: vector-db
+   environment:
+     POSTGRES_DB: vectors
+     POSTGRES_USER: postgres
+     POSTGRES_PASSWORD: postgres
+   ports:
+     - "5433:5432"
+   volumes:
+     - vector-db-data:/var/lib/postgresql/data
+   healthcheck:
+     test: ["CMD-SHELL", "pg_isready -U postgres -d vectors"]
+     interval: 5s
+     timeout: 5s
+     retries: 20
+
+
+ # One-shot: applies infra/vector-db/migrations (pgvector extension, doc_chunks).
+ vector-db-migrate:
+   image: flyway/flyway:11
+   container_name: vector-db-migrate
+   depends_on:
+     vector-db:
+       condition: service_healthy
+   environment:
+     FLYWAY_URL: jdbc:postgresql://vector-db:5432/vectors
+     FLYWAY_USER: postgres
+     FLYWAY_PASSWORD: postgres
+     FLYWAY_LOCATIONS: filesystem:/flyway/sql
+     FLYWAY_CONNECT_RETRIES: 10
+   volumes:
+     - ./infra/vector-db/migrations:/flyway/sql:ro
+   command: migrate
+   restart: "no"
+
+
+ # Single-node Kafka in KRaft mode (no Zookeeper).
+ # INTERNAL listener (kafka:29092) for containers, EXTERNAL (localhost:9092) for apps on your host/IDE.
+ kafka:
+   image: apache/kafka:3.9.1
+   container_name: kafka
+   ports:
+     - "9092:9092"
+   environment:
+     CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+     KAFKA_NODE_ID: 1
+     KAFKA_PROCESS_ROLES: broker,controller
+     KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+     KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+     KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+     KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+     KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+     KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+     KAFKA_LOG_DIRS: /var/lib/kafka/data
+     KAFKA_NUM_PARTITIONS: 3
+     KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+     KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+   volumes:
+     - kafka-data:/var/lib/kafka/data
+   healthcheck:
+     test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 > /dev/null 2>&1"]
+     interval: 10s
+     timeout: 10s
+     retries: 20
+
+
+ # Kafka Connect with the Debezium connectors pre-installed. REST API on :8083.
+ connect:
+   image: quay.io/debezium/connect:3.0
+   container_name: connect
+   depends_on:
+     kafka:
+       condition: service_healthy
+     flyway:
+       condition: service_completed_successfully
+   ports:
+     - "8083:8083"
+   environment:
+     BOOTSTRAP_SERVERS: kafka:29092
+     GROUP_ID: connect-cluster
+     CONFIG_STORAGE_TOPIC: _connect_configs
+     OFFSET_STORAGE_TOPIC: _connect_offsets
+     STATUS_STORAGE_TOPIC: _connect_statuses
+     CONFIG_STORAGE_REPLICATION_FACTOR: 1
+     OFFSET_STORAGE_REPLICATION_FACTOR: 1
+     STATUS_STORAGE_REPLICATION_FACTOR: 1
+     KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+     VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+     CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+     CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+   healthcheck:
+     test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors > /dev/null"]
+     interval: 10s
+     timeout: 5s
+     retries: 30
+
+
+ # One-shot: registers (or updates) the Debezium connector. PUT is idempotent.
+ # Makes an HTTP PUT request to http://connect:8083/connectors/documents-source/config with the JSON config in infra/connect/documents-source.json.
+ connect-init:
+   image: curlimages/curl:8.11.1
+   container_name: connect-init
+   depends_on:
+     connect:
+       condition: service_healthy
+   volumes:
+     - ./infra/connect/documents-source.json:/config/documents-source.json:ro
+   entrypoint: ["sh", "-c"]
+   command:
+     - >
+      curl -sf -X PUT -H 'Content-Type: application/json'
+      --data @/config/documents-source.json
+      http://connect:8083/connectors/documents-source/config
+      && echo ' -> connector documents-source registered'
+   restart: "no"
+
+
+ # Web UI for topics, messages, consumer groups and connectors: http://localhost:8085
+ kafka-ui:
+   image: ghcr.io/kafbat/kafka-ui:latest
+   container_name: kafka-ui
+   depends_on:
+     kafka:
+       condition: service_healthy
+   ports:
+     - "8085:8080"
+   environment:
+     KAFKA_CLUSTERS_0_NAME: local
+     KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+     KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: connect
+     KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+
+
+# Java consumer: CDC events -> chunks -> Ollama embeddings -> pgvector.
+ # Optional (profile "app"): usually you run it from the IDE. Start with: docker compose --profile app up -d
+ embedding-consumer:
+   build: ./consumer-embedder
+   container_name: embedding-consumer
+   profiles: ["app"]
+   depends_on:
+     kafka:
+       condition: service_healthy
+     vector-db-migrate:
+       condition: service_completed_successfully
+   environment:
+     KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+     VECTOR_DB_URL: jdbc:postgresql://vector-db:5432/vectors
+     # Ollama runs on the host machine, not in a container.
+     OLLAMA_BASE_URL: http://host.docker.internal:11434
+   extra_hosts:
+     - "host.docker.internal:host-gateway"
+
+
+volumes:
+ source-db-data:
+ vector-db-data:
+ kafka-data:

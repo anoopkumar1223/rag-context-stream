@@ -1,0 +1,57 @@
+spring:
+  application:
+    name: embedding-consumer
+  threads:
+    virtual:
+      enabled: true
+
+
+  datasource:
+    url: ${VECTOR_DB_URL:jdbc:postgresql://localhost:5433/vectors}
+    username: ${VECTOR_DB_USER:postgres}
+    password: ${VECTOR_DB_PASSWORD:postgres}
+
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: embedding-consumer
+      # New consumer group starts from the beginning of the topic (includes the Debezium snapshot).
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      max-poll-records: 50
+    producer:
+      # Used only to publish failed records to the dead-letter topic.
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    listener:
+      # Commit the offset after each record is processed successfully.
+      ack-mode: record
+      # One consumer thread per partition (the topic has 3).
+      concurrency: 3
+
+
+app:
+  topic: cdc.public.documents
+  ollama:
+    base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+    model: nomic-embed-text
+    dimensions: 768
+    # nomic-embed-text expects a task prefix; Phase 2 queries must use "search_query: ".
+    document-prefix: "search_document: "
+    timeout: 60s
+  chunking:
+    max-chars: 1000
+    overlap-chars: 150
+  retry:
+    initial-interval: 1s
+    multiplier: 2.0
+    max-interval: 30s
+    max-elapsed-time: 2m
+
+
+logging:
+  level:
+    com.example.embedder: INFO
+    org.apache.kafka: WARN
